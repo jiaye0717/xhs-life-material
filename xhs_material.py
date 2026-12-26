@@ -1,0 +1,557 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""小红书生活素材 CLI：链接进，无水印原图+嵌图Excel+编号文件夹出。
+提取发动机是 XHS-Downloader（JoeanAmier，GPL-3.0），本工具只调用它，不包含它的代码。
+用法见 SKILL.md / README.md。Python 3.10+，依赖 openpyxl、Pillow。
+"""
+import argparse, asyncio, csv, io, json, re, shutil, subprocess, sys, time, urllib.parse, urllib.request, zipfile
+from datetime import date
+from pathlib import Path
+
+GROUPS = {"青年组": "青年组", "年轻组": "青年组", "青年": "青年组", "年轻": "青年组",
+          "中年组": "中年组", "中年": "中年组"}
+IMG_EXT = {".jpg", ".jpeg", ".png", ".webp", ".heic", ".gif", ".bmp"}
+ALIASES = {
+    "分类": ["分类", "组别", "category"], "序号": ["序号", "编号", "index"],
+    "话题": ["真人性争议话题", "争议话题", "话题", "topic"],
+    "链接": ["链接", "分享链接", "笔记链接", "url", "link"],
+    "二创标题": ["二创标题"], "二创文案": ["二创文案"],
+    "场景词": ["场景词", "搜索词", "关键词"],
+}
+
+def norm_group(v):
+    v = str(v or "").strip()
+    if v not in GROUPS:
+        raise ValueError(f"分类只能是青年组/中年组，收到：{v!r}")
+    return GROUPS[v]
+
+def state_path(batch): return Path(batch) / ".batch-state.json"
+
+def load_state(batch):
+    p = state_path(batch)
+    if p.exists():
+        return json.loads(p.read_text(encoding="utf-8"))
+    return {"date": Path(batch).name, "items": {}}
+
+def save_state(batch, st):
+    state_path(batch).write_text(json.dumps(st, ensure_ascii=False, indent=2), encoding="utf-8")
+
+def read_rows(path):
+    path = Path(path)
+    if path.suffix.lower() in (".xlsx", ".xlsm"):
+        from openpyxl import load_workbook
+        wb = load_workbook(path, read_only=True, data_only=True)
+        rows = []
+        for ws in wb.worksheets:
+            it = ws.iter_rows(values_only=True)
+            try: header = [str(c).strip() if c is not None else "" for c in next(it)]
+            except StopIteration: continue
+            for r in it:
+                d = {header[i]: r[i] for i in range(min(len(header), len(r))) if header[i]}
+                if any(v not in (None, "") for v in d.values()):
+                    if "分类" not in d:  # sheet名如「青年13」时用sheet名推分类
+                        for k in GROUPS:
+                            if k in ws.title: d["分类"] = k; break
+                    rows.append(d)
+        return rows
+    with path.open(encoding="utf-8-sig", newline="") as f:
+        return list(csv.DictReader(f))
+
+def pick(row, field):
+    for k in ALIASES[field]:
+        if row.get(k) not in (None, ""):
+            return str(row[k]).strip()
+    return ""
+
+def parse_items(rows):
+    items, counters = [], {}
+    for row in rows:
+        link = pick(row, "链接")
+        m = re.search(r"https?://\S+", link)
+        if m: link = m.group(0).rstrip("，。；、）)")
+        if not link: continue
+        group = norm_group(pick(row, "分类"))
+        idx_raw = pick(row, "序号")
+        counters[group] = counters.get(group, 0) + 1
+        idx = int(re.sub(r"\D", "", idx_raw) or counters[group])
+        counters[group] = max(counters[group], idx)
+        items.append({"分类": group, "序号": idx, "话题": pick(row, "话题"),
+                      "链接": link, "二创标题": pick(row, "二创标题"),
+                      "二创文案": pick(row, "二创文案"), "场景词": pick(row, "场景词")})
+    return items
+
+# ---------- init ----------
+def cmd_init(a):
+    d = a.date or date.today().strftime("%Y%m%d")
+    if not re.fullmatch(r"\d{8}", d): sys.exit("日期格式要 YYYYMMDD，如 20261226")
+    batch = Path(a.out) / d
+    for g in ("青年组", "中年组"): (batch / g).mkdir(parents=True, exist_ok=True)
+    st = load_state(batch); st["date"] = d
+    st["plan"] = {"青年组": a.young, "中年组": a.middle}
+    save_state(batch, st)
+    tpl = batch / "links.csv"
+    if not tpl.exists():
+        tpl.write_text("分类,序号,真人性争议话题,场景词,链接,二创标题,二创文案\n"
+                       "青年组,1,示例话题（改掉）,场景词,https://www.xiaohongshu.com/explore/xxx?xsec_token=xxx,,\n",
+                       encoding="utf-8-sig")
+    print(f"批次已建：{batch}（青年组/中年组/ + links.csv 模板）")
+    print(f"Excel 将生成在日期总文件夹根目录：{batch / (d + '-小红书养号素材.xlsx')}")
+    return 0
+
+# ---------- extract ----------
+def mock_extract(item, folder):
+    from PIL import Image, ImageDraw
+    if "fail" in item["链接"]: raise RuntimeError("模拟失败：链接无token/笔记不存在")
+    if "video" in item["链接"]:
+        return {"作品类型": "视频", "原标题": "模拟视频笔记", "原文案": "", "原标签": "",
+                "发布时间": "", "作者": "mock", "files": []}
+    files = []
+    for i in range(1, 4):
+        p = folder / f"{i:02d}.jpg"
+        img = Image.new("RGB", (900, 1200), (200 + i * 15, 180, 160))
+        ImageDraw.Draw(img).text((40, 40), f"MOCK {item['分类']} {item['序号']:02d}-{i}", fill=(60, 40, 30))
+        img.save(p, quality=90); files.append(p.name)
+    if item["序号"] == 1:  # 模拟实况图：图片+mp4
+        (folder / "01_live.mp4").write_bytes(b"\x00\x00\x00\x18ftypmp42mock-live")
+        files.append("01_live.mp4")
+    return {"作品类型": "图文", "原标题": f"模拟原标题{item['序号']}",
+            "原文案": "模拟原文案，真实运行时这里是笔记正文。", "原标签": "生活 日常",
+            "发布时间": "2026-12-26_10:00:00", "作者": "mock作者", "files": files}
+
+def find_xhs(a):
+    cands = [a.xhs_path, str(Path(__file__).parent / "tools" / "xhs-downloader"),
+             str(Path.home() / "workspace" / "tools" / "xhs-downloader")]
+    for c in cands:
+        if c and (Path(c) / "source" / "__init__.py").exists(): return Path(c)
+    return None
+
+async def real_extract_all(items_todo, a, batch, st):
+    xhs_dir = find_xhs(a)
+    if not xhs_dir:
+        sys.exit("没找到 XHS-Downloader。请从官方 GitHub JoeanAmier/XHS-Downloader 下载，"
+                 "解压到本工具 tools/xhs-downloader/（含 source 文件夹），或用 --xhs-path 指定路径。")
+    sys.path.insert(0, str(xhs_dir))
+    from source import XHS  # noqa
+    async with XHS(work_path=str(batch), folder_name="_xhs_tmp", image_format="JPEG",
+                   live_download=True, video_download=a.allow_video,
+                   download_record=False, record_data=False, author_archive=False) as xhs:
+        for item, folder in items_todo:
+            yield item, folder, await xhs.extract(item["链接"], download=False)
+
+def download(url, dest):
+    req = urllib.request.Request(url, headers={
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130 Safari/537.36",
+        "Referer": "https://www.xiaohongshu.com/"})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        data = r.read()
+        ctype = r.headers.get_content_type()
+    ext = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp",
+           "video/mp4": ".mp4"}.get(ctype) or Path(url.split("?")[0]).suffix.lower() or ".jpg"
+    if ext not in IMG_EXT and ext != ".mp4": ext = ".jpg"
+    p = dest.with_suffix(ext); p.write_bytes(data); return p
+
+def save_real(data, folder, allow_video):
+    if not data: raise RuntimeError("提取返回空：链接可能无xsec_token、已删除或被限制")
+    typ = str(data.get("作品类型") or "")
+    meta = {"作品类型": typ, "原标题": data.get("作品标题") or "",
+            "原文案": data.get("作品描述") or "", "原标签": data.get("作品标签") or "",
+            "发布时间": str(data.get("发布时间") or ""), "作者": data.get("作者昵称") or ""}
+    if typ == "视频" and not allow_video:
+        meta["files"] = []; return meta
+    urls = data.get("下载地址") or []
+    if isinstance(urls, str): urls = urls.split()
+    lives = data.get("动图地址") or []
+    if isinstance(lives, str): lives = [x if x != "NaN" else None for x in lives.split()]
+    files = []
+    for i, u in enumerate(urls, 1):
+        if not u: continue
+        p = download(u, folder / f"{i:02d}")
+        files.append(p.name)
+        live = lives[i - 1] if i - 1 < len(lives) else None
+        if live:
+            lp = download(live, folder / f"{i:02d}_live")
+            files.append(lp.name)
+    if not files: raise RuntimeError("没下载到任何文件")
+    meta["files"] = files
+    return meta
+
+
+# ---------- 第三方解析站引擎（云端投链接，解析站服务器去取，不直连小红书） ----------
+TOOLPRO_URL = "https://www.toolpro.cc/tool/xiaohongshu-parser"
+
+def toolpro_extract(link, folder, allow_video):
+    """把链接投给 ToolPro 解析站（免费、无需注册），拿无水印原图/实况/文案。
+    解析站服务器直连小红书，本机只和解析站说话，海外出口不直连小红书。"""
+    body = urllib.parse.urlencode({"action": "parse", "text": link, "cookie": ""}).encode()
+    req = urllib.request.Request(TOOLPRO_URL, data=body, headers={
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130 Safari/537.36",
+        "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8"})
+    j = None
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(req, timeout=100) as r:
+                j = json.loads(r.read().decode("utf-8", "ignore"))
+            break
+        except Exception:
+            if attempt == 2: raise
+            time.sleep(3)
+    if not j.get("ok"):
+        raise RuntimeError("解析站返回失败：" + str(j.get("error") or "未知")[:200])
+    d = j.get("data") or {}; m = d.get("meta") or {}
+    origs = [x for x in (d.get("images") or []) if "原图" in str(x.get("label", ""))]
+    videos = d.get("videos") or []; lives = d.get("live") or []
+    meta = {"作品类型": "视频" if videos and not origs else "图文",
+            "原标题": m.get("title") or "", "原文案": m.get("desc") or m.get("pure_desc") or "",
+            "原标签": " ".join("#" + t for t in (m.get("hashtags") or [])),
+            "发布时间": str(m.get("create_time") or ""), "作者": m.get("author") or ""}
+    if meta["作品类型"] == "视频" and not allow_video:
+        meta["files"] = []; return meta
+    def dl(item, dest):
+        sg = item.get("signed") or {}
+        if sg.get("u"):
+            url = TOOLPRO_URL + "?action=download&u=" + urllib.parse.quote(sg["u"]) + \
+                  "&sig=" + urllib.parse.quote(sg.get("sig", "")) + "&name=" + urllib.parse.quote(dest.name)
+        else:
+            url = item.get("url") or ""
+        if not url: raise RuntimeError("解析站没给下载地址")
+        return download(url, dest)
+    files = []
+    for i, im in enumerate(origs, 1):
+        files.append(dl(im, folder / f"{i:02d}").name)
+    for i, lv in enumerate(lives, 1):
+        try: files.append(dl(lv, folder / f"{i:02d}_live").name)
+        except Exception: pass
+    if allow_video:
+        for i, v in enumerate(videos, 1):
+            files.append(dl(v, folder / f"video{i:02d}").name)
+    if not files: raise RuntimeError("解析站没返回原图")
+    meta["files"] = files
+    return meta
+
+
+WANYI_ZIP_URL = "https://codeload.github.com/Ryan7t/wanyi-watermark/zip/refs/heads/master"
+
+def wanyi_extract(link, folder, allow_video):
+    """GitHub 去水印工具 wanyi-watermark（云端本地运行）：投链接出原图/视频/标题/文案。"""
+    here = Path(__file__).parent
+    wdir = here / "tools" / "wanyi-watermark"
+    if not (wdir / "wanyi_watermark" / "xiaohongshu_processor.py").exists():
+        raise RuntimeError("wanyi-watermark 未安装，先跑 setup")
+    sys.path.insert(0, str(wdir))
+    from wanyi_watermark.xiaohongshu_processor import XiaohongshuProcessor
+    r = XiaohongshuProcessor(timeout=30).parse_media(link)
+    meta = {"作品类型": "视频" if r.get("type") == "video" else "图文",
+            "原标题": r.get("title") or "", "原文案": r.get("desc") or "",
+            "原标签": "", "发布时间": "", "作者": ""}
+    if meta["作品类型"] == "视频" and not allow_video:
+        meta["files"] = []; return meta
+    files = []
+    for i, im in enumerate(r.get("images") or [], 1):
+        files.append(download(im.get("url_png") or im.get("url_webp"), folder / f"{i:02d}").name)
+    if allow_video and r.get("url"):
+        files.append(download(r["url"], folder / "video01").name)
+    if not files: raise RuntimeError("wanyi 没返回图片")
+    meta["files"] = files
+    return meta
+
+def cmd_extract(a):
+    batch = Path(a.batch); st = load_state(batch)
+    items = parse_items(read_rows(a.links))
+    if not items: sys.exit("链接表里没有可用行（检查分类/链接列）")
+    todo = []
+    for item in items:
+        key = f"{item['分类']}-{item['序号']:02d}"
+        folder = batch / item["分类"] / f"{item['序号']:02d}"
+        old = st["items"].get(key, {})
+        if old.get("status") == "done" and old.get("files") and \
+                all((folder / f).exists() for f in old["files"]):
+            old.update({k: item[k] for k in ("话题", "二创标题", "二创文案", "链接") if item[k]})
+            st["items"][key] = old
+            print(f"跳过已完成 {key}（断点续跑）"); continue
+        folder.mkdir(parents=True, exist_ok=True)
+        todo.append((item, folder))
+    async def run_real():
+        async for item, folder, data in real_extract_all(todo, a, batch, st):
+            yield item, folder, data
+    results = []
+    if not a.mock and getattr(a, "engine", "auto") in ("auto", "toolpro") and todo:
+        remain = []
+        for item, folder in todo:
+            try:
+                results.append((item, folder, toolpro_extract(item["链接"], folder, a.allow_video), None))
+                print(f"解析站提取成功 {item['分类']}-{item['序号']:02d}")
+            except Exception as e:
+                print(f"解析站失败 {item['分类']}-{item['序号']:02d}：{e}，换 GitHub 去水印工具 wanyi 再试")
+                try:
+                    results.append((item, folder, wanyi_extract(item["链接"], folder, a.allow_video), None))
+                    print(f"wanyi 提取成功 {item['分类']}-{item['序号']:02d}")
+                except Exception as e2:
+                    print(f"wanyi 失败 {item['分类']}-{item['序号']:02d}：{e2}")
+                    remain.append((item, folder))
+            time.sleep(2)  # 对解析站放慢节奏
+        todo = remain if getattr(a, "engine", "auto") == "auto" else []
+        for item, folder in (remain if getattr(a, "engine", "auto") == "toolpro" else []):
+            results.append((item, folder, None, "解析站提取失败"))
+    if a.mock:
+        for item, folder in todo:
+            try: results.append((item, folder, mock_extract(item, folder), None))
+            except Exception as e: results.append((item, folder, None, str(e)))
+    elif todo:
+        async def collect():
+            out = []
+            async for item, folder, data in run_real():
+                try: out.append((item, folder, save_real(data, folder, a.allow_video), None))
+                except Exception as e: out.append((item, folder, None, str(e)))
+            return out
+        results = asyncio.run(collect())
+    for item, folder, meta, err in results:
+        key = f"{item['分类']}-{item['序号']:02d}"
+        rec = {**item, "folder": f"{item['分类']}/{item['序号']:02d}"}
+        if err:
+            rec.update(status="failed", error=err, files=[])
+            print(f"失败 {key}：{err}（进待补抓，不卡整批）")
+        elif meta["作品类型"] == "视频" and not a.allow_video:
+            rec.update(status="skipped-video", **meta)
+            print(f"跳过纯视频 {key}（默认不提取，--allow-video 可开）")
+        else:
+            rec.update(status="done", **meta)
+            print(f"完成 {key}：{len(meta['files'])} 个文件")
+        st["items"][key] = rec
+    save_state(batch, st)
+    done = sum(1 for v in st["items"].values() if v["status"] == "done")
+    print(f"本批状态：完成 {done} / 共 {len(st['items'])}，状态文件 {state_path(batch)}")
+    return 0
+
+# ---------- finalize ----------
+def thumb(src, tmpdir, idx):
+    from PIL import Image
+    im = Image.open(src).convert("RGB")
+    im.thumbnail((220, 280))
+    p = Path(tmpdir) / f"t{idx}.png"; im.save(p); return p, im.size
+
+def cmd_finalize(a):
+    batch = Path(a.batch).resolve(); st = load_state(batch)
+    d = st.get("date") or batch.name
+    xlsx = batch / f"{d}-小红书养号素材.xlsx"
+    assert xlsx.parent == batch, "Excel 必须在日期总文件夹根目录内"
+    from openpyxl import Workbook
+    from openpyxl.drawing.image import Image as XLImage
+    from openpyxl.styles import Alignment, Font
+    import tempfile
+    items = sorted(st["items"].values(), key=lambda x: (x["分类"], x["序号"]))
+    wb = Workbook(); ws = wb.active; ws.title = "素材汇总"
+    head = ["序号", "分类", "图片预览", "真人性争议话题", "二创标题", "二创文案", "图片文件夹"]
+    ws.append(head)
+    for c in ws[1]: c.font = Font(bold=True)
+    widths = [8, 10, 34, 34, 28, 52, 18]
+    for i, w in enumerate(widths, 1): ws.column_dimensions[chr(64 + i)].width = w
+    with tempfile.TemporaryDirectory() as td:
+        row = 2; n = 0
+        for it in items:
+            if it["status"] != "done": continue
+            ws.cell(row, 1, it["序号"]); ws.cell(row, 2, it["分类"])
+            ws.cell(row, 4, it.get("话题", "")); ws.cell(row, 5, it.get("二创标题", ""))
+            ws.cell(row, 6, it.get("二创文案", "")); ws.cell(row, 7, it["folder"])
+            for c in range(1, 8):
+                ws.cell(row, c).alignment = Alignment(wrap_text=True, vertical="top")
+            y, total_h = 0, 0
+            for f in it.get("files", []):
+                src = batch / it["folder"] / f
+                if src.suffix.lower() not in IMG_EXT or not src.exists(): continue
+                n += 1; tp, (w, h) = thumb(src, td, n)
+                xi = XLImage(str(tp)); xi.width, xi.height = w // 2, h // 2
+                from openpyxl.drawing.spreadsheet_drawing import OneCellAnchor, AnchorMarker
+                from openpyxl.drawing.xdr import XDRPositiveSize2D
+                xi.anchor = OneCellAnchor(_from=AnchorMarker(col=2, colOff=0, row=row - 1,
+                                                            rowOff=int(y * 9525)),
+                                          ext=XDRPositiveSize2D(cx=int(xi.width * 9525),
+                                                                cy=int(xi.height * 9525)))
+                ws.add_image(xi); y += h // 2 + 4; total_h = y
+            ws.row_dimensions[row].height = max(90, total_h * 0.75)
+            row += 1
+        ws2 = wb.create_sheet("内部信息")
+        ws2.append(["序号", "分类", "原标题", "原文案", "原标签", "链接", "发布时间", "作者", "状态"])
+        for it in items:
+            ws2.append([it["序号"], it["分类"], it.get("原标题", ""), it.get("原文案", ""),
+                        it.get("原标签", ""), it.get("链接", ""), it.get("发布时间", ""),
+                        it.get("作者", ""), it["status"]])
+        ws3 = wb.create_sheet("待补抓")
+        ws3.append(["序号", "分类", "真人性争议话题", "链接", "原因"])
+        for it in items:
+            if it["status"] != "done":
+                ws3.append([it["序号"], it["分类"], it.get("话题", ""), it.get("链接", ""),
+                            it.get("error", it["status"])])
+        wb.save(xlsx)
+    print(f"Excel 已生成（日期总文件夹根目录内）：{xlsx}")
+    if not a.no_zip:
+        zpath = batch.parent / f"{d}.zip"
+        with zipfile.ZipFile(zpath, "w", zipfile.ZIP_DEFLATED) as z:
+            for p in sorted(batch.rglob("*")):
+                if p.is_file() and "_xhs_tmp" not in p.parts:
+                    z.write(p, Path(d) / p.relative_to(batch))
+        print(f"整包 zip：{zpath}")
+    return 0
+
+# ---------- validate / ledger ----------
+def ledger_rows(path):
+    p = Path(path)
+    if not p.exists(): return []
+    with p.open(encoding="utf-8-sig", newline="") as f: return list(csv.DictReader(f))
+
+def cmd_ledger(a):
+    rows = ledger_rows(a.ledger)
+    topics = {r.get("话题", "").strip() for r in rows}
+    if a.action == "check":
+        if a.topic.strip() in topics:
+            print(f"拒绝：一模一样的话题已用过：{a.topic}"); return 2
+        print("可用：账本里没有一模一样的话题（同主题换说法可以）"); return 0
+    if a.topic.strip() in topics:
+        print(f"拒绝写入：一模一样的话题已存在：{a.topic}"); return 2
+    new = not Path(a.ledger).exists()
+    with Path(a.ledger).open("a", encoding="utf-8-sig", newline="") as f:
+        w = csv.writer(f)
+        if new: w.writerow(["日期", "分类", "话题"])
+        w.writerow([a.date or date.today().strftime("%Y%m%d"), norm_group(a.group), a.topic.strip()])
+    print(f"已记入话题账本：{a.topic}"); return 0
+
+def cmd_validate(a):
+    batch = Path(a.batch).resolve(); st = load_state(batch); d = st.get("date") or batch.name
+    problems = []
+    xlsx = batch / f"{d}-小红书养号素材.xlsx"
+    if xlsx.parent != batch or not xlsx.exists():
+        problems.append(f"Excel 不在日期总文件夹根目录内或不存在：{xlsx}")
+    items = list(st["items"].values())
+    for g in ("青年组", "中年组"):
+        done = [i for i in items if i["分类"] == g and i["status"] == "done"]
+        print(f"{g}：完成 {len(done)} 条")
+    seen = {}
+    ledger_topics = {r.get("话题", "").strip() for r in ledger_rows(a.ledger)} if a.ledger else set()
+    for it in items:
+        key = f"{it['分类']}-{it['序号']:02d}"
+        if not it.get("话题"): problems.append(f"{key} 缺真人性争议话题（必填，要贴图）")
+        t = (it.get("话题") or "").strip()
+        if t and t in seen: problems.append(f"{key} 话题与 {seen[t]} 一模一样：{t}")
+        if t: seen[t] = key
+        if it["status"] == "done":
+            imgs = [f for f in it.get("files", []) if Path(f).suffix.lower() in IMG_EXT]
+            if not imgs: problems.append(f"{key} 没有图片")
+            for f in it.get("files", []):
+                if not (batch / it["folder"] / f).exists(): problems.append(f"{key} 文件缺失 {f}")
+        else:
+            print(f"待补抓/跳过 {key}：{it.get('error', it['status'])}")
+    if problems:
+        print("校验不通过："); [print(" -", p) for p in problems]; return 1
+    print(f"校验通过。Excel 位置确认在日期总文件夹根目录：{xlsx}")
+    return 0
+
+
+# ---------- setup / run（AI 一键执行，用户只登录） ----------
+XHS_ZIP_URL = "https://codeload.github.com/JoeanAmier/XHS-Downloader/zip/refs/heads/master"
+
+def pip_install(req_file):
+    print(f"安装依赖：{req_file}")
+    subprocess.run([sys.executable, "-m", "pip", "install", "-r", str(req_file)], check=True)
+
+def cmd_setup(a):
+    """AI 自己装好一切：本工具依赖 + XHS-Downloader 发动机及其依赖。幂等，已装跳过。"""
+    here = Path(__file__).parent
+    if not a.skip_pip:
+        pip_install(here / "requirements.txt")
+    dest = here / "tools" / "xhs-downloader"
+    if (dest / "source" / "__init__.py").exists():
+        print(f"XHS-Downloader 已在 {dest}，跳过下载")
+    else:
+        print("从官方 GitHub 下载 XHS-Downloader ...")
+        req = urllib.request.Request(XHS_ZIP_URL, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=120) as r:
+            data = r.read()
+        dest.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(io.BytesIO(data)) as z:
+            for info in z.infolist():
+                parts = Path(info.filename).parts
+                if len(parts) < 2: continue
+                target = dest.joinpath(*parts[1:])
+                if info.is_dir():
+                    target.mkdir(parents=True, exist_ok=True)
+                else:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(z.read(info.filename))
+        if not (dest / "source" / "__init__.py").exists():
+            sys.exit("下载解压后没找到 source 文件夹，安装失败")
+        print(f"XHS-Downloader 已装到 {dest}")
+    wdest = here / "tools" / "wanyi-watermark"
+    if (wdest / "wanyi_watermark" / "xiaohongshu_processor.py").exists():
+        print(f"wanyi-watermark 已在 {wdest}，跳过下载")
+    else:
+        print("从官方 GitHub 下载 wanyi-watermark 去水印工具 ...")
+        req = urllib.request.Request(WANYI_ZIP_URL, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=120) as r:
+            data = r.read()
+        wdest.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(io.BytesIO(data)) as z:
+            for info in z.infolist():
+                parts = Path(info.filename).parts
+                if len(parts) < 2: continue
+                target = wdest.joinpath(*parts[1:])
+                if info.is_dir():
+                    target.mkdir(parents=True, exist_ok=True)
+                else:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(z.read(info.filename))
+        print(f"wanyi-watermark 已装到 {wdest}")
+    if not a.skip_pip:
+        subprocess.run([sys.executable, "-m", "pip", "install", "requests"], check=True)
+    if not a.skip_pip and (dest / "requirements.txt").exists():
+        pip_install(dest / "requirements.txt")
+    print("setup 完成：AI 可以直接跑 run 了")
+    return 0
+
+def cmd_run(a):
+    """一条命令跑完整批：setup -> init -> extract -> finalize -> validate -> 输出文件夹+zip。"""
+    if not a.skip_setup:
+        cmd_setup(a)
+    d = a.date or date.today().strftime("%Y%m%d")
+    batch = Path(a.out) / d
+    if not (batch / ".batch-state.json").exists():
+        cmd_init(a)
+    links = a.links or str(batch / "links.csv")
+    a.batch = str(batch); a.links = links
+    cmd_extract(a)
+    a.no_zip = False
+    cmd_finalize(a)
+    rc = cmd_validate(a)
+    print(f"成品文件夹：{batch.resolve()}")
+    print(f"成品 zip：{(batch.parent / (d + '.zip')).resolve()}")
+    return rc
+
+def main():
+    ap = argparse.ArgumentParser(description="小红书生活素材 Skill+CLI")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("init"); p.add_argument("--date"); p.add_argument("--out", default=".")
+    p.add_argument("--young", type=int); p.add_argument("--middle", type=int); p.set_defaults(fn=cmd_init)
+    p = sub.add_parser("extract"); p.add_argument("--batch", required=True)
+    p.add_argument("--links", required=True); p.add_argument("--mock", action="store_true")
+    p.add_argument("--allow-video", action="store_true"); p.add_argument("--xhs-path")
+    p.add_argument("--engine", choices=["auto", "toolpro", "xhs"], default="auto")
+    p.set_defaults(fn=cmd_extract)
+    p = sub.add_parser("finalize"); p.add_argument("--batch", required=True)
+    p.add_argument("--no-zip", action="store_true"); p.set_defaults(fn=cmd_finalize)
+    p = sub.add_parser("validate"); p.add_argument("--batch", required=True)
+    p.add_argument("--ledger"); p.set_defaults(fn=cmd_validate)
+    p = sub.add_parser("ledger"); p.add_argument("action", choices=["check", "add"])
+    p.add_argument("--ledger", default="topics-ledger.csv"); p.add_argument("--topic", required=True)
+    p.add_argument("--group", default="青年组"); p.add_argument("--date"); p.set_defaults(fn=cmd_ledger)
+    p = sub.add_parser("setup"); p.add_argument("--skip-pip", action="store_true")
+    p.set_defaults(fn=cmd_setup)
+    p = sub.add_parser("run"); p.add_argument("--date"); p.add_argument("--out", default=".")
+    p.add_argument("--young", type=int); p.add_argument("--middle", type=int)
+    p.add_argument("--links"); p.add_argument("--mock", action="store_true")
+    p.add_argument("--allow-video", action="store_true"); p.add_argument("--xhs-path")
+    p.add_argument("--engine", choices=["auto", "toolpro", "xhs"], default="auto")
+    p.add_argument("--skip-setup", action="store_true"); p.add_argument("--skip-pip", action="store_true")
+    p.add_argument("--ledger", default="topics-ledger.csv"); p.set_defaults(fn=cmd_run)
+    a = ap.parse_args()
+    return a.fn(a)
+
+if __name__ == "__main__":
+    sys.exit(main())

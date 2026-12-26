@@ -1,0 +1,53 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""模拟端到端测试：init -> extract --mock -> finalize -> validate + 账本去重 + 断点续跑。"""
+import subprocess, sys, tempfile, zipfile
+from pathlib import Path
+
+KIT = Path(__file__).resolve().parent.parent
+CLI = [sys.executable, str(KIT / "xhs_material.py")]
+
+def run(*args, expect=0):
+    r = subprocess.run(CLI + list(args), capture_output=True, text=True)
+    print("$", " ".join(args)); print(r.stdout.strip())
+    assert r.returncode == expect, f"exit {r.returncode} != {expect}\n{r.stderr}"
+    return r.stdout
+
+with tempfile.TemporaryDirectory() as td:
+    td = Path(td)
+    run("init", "--date", "20261226", "--out", str(td), "--young", "2", "--middle", "1")
+    batch = td / "20261226"
+    (batch / "links.csv").write_text(
+        "分类,序号,真人性争议话题,场景词,链接,二创标题,二创文案\n"
+        "青年组,1,跨年回老家陪爸妈，还是跟朋友出去玩？,跨年,https://www.xiaohongshu.com/explore/mock1?xsec_token=t,二创标题一,二创文案一 #生活\n"
+        "青年组,2,工资到手先存起来，还是先犒劳自己？,工资,https://www.xiaohongshu.com/explore/mock2?xsec_token=t,二创标题二,二创文案二\n"
+        "青年组,3,模拟失败话题,场景,https://www.xiaohongshu.com/explore/fail1,,\n"
+        "中年组,1,退休金自己花，还是贴补儿女？,退休,https://www.xiaohongshu.com/explore/mock3?xsec_token=t,二创标题三,二创文案三\n",
+        encoding="utf-8-sig")
+    run("extract", "--batch", str(batch), "--links", str(batch / "links.csv"), "--mock")
+    # 断点续跑：再跑一次，已完成应跳过
+    out = run("extract", "--batch", str(batch), "--links", str(batch / "links.csv"), "--mock")
+    assert out.count("跳过已完成") == 3, out
+    run("finalize", "--batch", str(batch))
+    # Excel 必须在日期总文件夹根目录内，与青年组/中年组并排
+    xlsx = batch / "20261226-小红书养号素材.xlsx"
+    assert xlsx.exists() and xlsx.parent == batch, xlsx
+    assert (batch / "青年组" / "01").is_dir() and (batch / "中年组" / "01").is_dir()
+    assert (batch / "青年组" / "01" / "01_live.mp4").exists(), "实况mp4缺失"
+    from openpyxl import load_workbook
+    wb = load_workbook(xlsx)
+    ws = wb["素材汇总"]
+    print(f"Excel嵌图数量：{len(ws._images)}（3条完成 x 3张 = 9）")
+    assert len(ws._images) == 9
+    assert wb["待补抓"].max_row == 2, "待补抓应有1条失败"
+    z = td / "20261226.zip"
+    assert z.exists()
+    names = zipfile.ZipFile(z).namelist()
+    assert "20261226/20261226-小红书养号素材.xlsx" in names, names
+    run("validate", "--batch", str(batch), "--ledger", str(td / "ledger.csv"))
+    # 话题账本：一模一样拒绝，同主题换说法放行
+    led = str(td / "ledger.csv")
+    run("ledger", "add", "--ledger", led, "--group", "中年组", "--topic", "借钱给亲戚，要不要写借条？")
+    run("ledger", "check", "--ledger", led, "--topic", "借钱给亲戚，要不要写借条？", expect=2)
+    run("ledger", "check", "--ledger", led, "--topic", "亲戚开口借钱，不写借条敢借吗？", expect=0)
+    print("\n全部模拟测试通过：结构/Excel位置/嵌图/待补抓/续跑/账本去重 OK")
