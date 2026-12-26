@@ -139,18 +139,28 @@ async def real_extract_all(items_todo, a, batch, st):
             yield item, folder, await xhs.extract(item["链接"], download=False)
 
 def download(url, dest):
-    req = urllib.request.Request(url, headers={
+    headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130 Safari/537.36",
-        "Referer": "https://www.xiaohongshu.com/"})
-    with urllib.request.urlopen(req, timeout=60) as r:
-        data = r.read()
-        ctype = r.headers.get_content_type()
+        "Referer": "https://www.xiaohongshu.com/"}
+    try:
+        import requests
+        r = requests.get(url, headers=headers, timeout=60)
+        r.raise_for_status()
+        data = r.content
+        ctype = (r.headers.get("Content-Type") or "").split(";")[0].strip()
+    except ImportError:
+        req = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            data = resp.read()
+            ctype = resp.headers.get_content_type()
     ext = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp",
            "video/mp4": ".mp4"}.get(ctype) or Path(url.split("?")[0]).suffix.lower() or ".jpg"
     if ext not in IMG_EXT and ext != ".mp4": ext = ".jpg"
     p = dest.with_suffix(ext); p.write_bytes(data); return p
 
 def save_real(data, folder, allow_video):
+    if isinstance(data, list):  # XHS-Downloader extract 返回列表
+        data = next((x for x in data if isinstance(x, dict) and x), None)
     if not data: raise RuntimeError("提取返回空：链接可能无xsec_token、已删除或被限制")
     typ = str(data.get("作品类型") or "")
     meta = {"作品类型": typ, "原标题": data.get("作品标题") or "",
@@ -182,15 +192,26 @@ TOOLPRO_URL = "https://www.toolpro.cc/tool/xiaohongshu-parser"
 def toolpro_extract(link, folder, allow_video):
     """把链接投给 ToolPro 解析站（免费、无需注册），拿无水印原图/实况/文案。
     解析站服务器直连小红书，本机只和解析站说话，海外出口不直连小红书。"""
-    body = urllib.parse.urlencode({"action": "parse", "text": link, "cookie": ""}).encode()
-    req = urllib.request.Request(TOOLPRO_URL, data=body, headers={
+    headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130 Safari/537.36",
-        "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8"})
+        "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8"}
     j = None
     for attempt in range(3):
         try:
-            with urllib.request.urlopen(req, timeout=100) as r:
-                j = json.loads(r.read().decode("utf-8", "ignore"))
+            # 解析站响应无 Content-Length 且会提前断开，urllib 易 IncompleteRead；
+            # requests 能完整读回（2026-12-26 本机实测），优先用它。
+            import requests
+            r = requests.post(TOOLPRO_URL,
+                              data={"action": "parse", "text": link, "cookie": ""},
+                              headers=headers, timeout=100)
+            r.raise_for_status()
+            j = r.json()
+            break
+        except ImportError:
+            body = urllib.parse.urlencode({"action": "parse", "text": link, "cookie": ""}).encode()
+            req = urllib.request.Request(TOOLPRO_URL, data=body, headers=headers)
+            with urllib.request.urlopen(req, timeout=100) as resp:
+                j = json.loads(resp.read().decode("utf-8", "ignore"))
             break
         except Exception:
             if attempt == 2: raise
@@ -303,7 +324,7 @@ def cmd_extract(a):
                 try: out.append((item, folder, save_real(data, folder, a.allow_video), None))
                 except Exception as e: out.append((item, folder, None, str(e)))
             return out
-        results = asyncio.run(collect())
+        results.extend(asyncio.run(collect()))
     for item, folder, meta, err in results:
         key = f"{item['分类']}-{item['序号']:02d}"
         rec = {**item, "folder": f"{item['分类']}/{item['序号']:02d}"}
