@@ -50,4 +50,27 @@ with tempfile.TemporaryDirectory() as td:
     run("ledger", "add", "--ledger", led, "--group", "中年组", "--topic", "借钱给亲戚，要不要写借条？")
     run("ledger", "check", "--ledger", led, "--topic", "借钱给亲戚，要不要写借条？", expect=2)
     run("ledger", "check", "--ledger", led, "--topic", "亲戚开口借钱，不写借条敢借吗？", expect=0)
-    print("\n全部模拟测试通过：结构/Excel位置/嵌图/待补抓/续跑/账本去重 OK")
+    # 换备选链接：同一序号链接变了必须清旧图重提，不许断点跳过
+    links_text=(batch/"links.csv").read_text(encoding="utf-8-sig").replace("mock1?","mock1b?")
+    (batch/"links.csv").write_text(links_text,encoding="utf-8-sig")
+    out=run("extract","--batch",str(batch),"--links",str(batch/"links.csv"),"--mock")
+    assert "链接已变更 青年组-01" in out, out
+    assert out.count("跳过已完成")==2, out
+    run("finalize","--batch",str(batch))
+    run("validate","--batch",str(batch),"--ledger",str(td/"ledger.csv"))
+    # run 整批：自动记账本、账本随包、版本号
+    out=run("--version"); assert "2026.12.27.1" in out, out
+    td2=td/"run-case"; td2.mkdir()
+    (td2/"links.csv").write_text(
+        "分类,序号,真人性争议话题,场景词,链接,二创标题,二创文案\n"
+        "青年组,1,周末躺平还是出门？,周末,https://www.xiaohongshu.com/explore/mockA?xsec_token=t,标题A,文案A\n"
+        "中年组,1,老房子卖掉还是留着？,老房子,https://www.xiaohongshu.com/explore/mockB?xsec_token=t,标题B,文案B\n",
+        encoding="utf-8-sig")
+    run("run","--skip-setup","--mock","--date","20261227","--out",str(td2),
+        "--young","1","--middle","1","--links",str(td2/"links.csv"),
+        "--ledger",str(td2/"ledger.csv"))
+    led=(td2/"ledger.csv").read_text(encoding="utf-8-sig")
+    assert "周末躺平还是出门？" in led and "老房子卖掉还是留着？" in led, led
+    names=zipfile.ZipFile(td2/"20261227.zip").namelist()
+    assert "20261227/topics-ledger.csv" in names, names
+    print("\n全部模拟测试通过：结构/Excel位置/嵌图/待补抓/续跑/换备选重提/账本自动记账随包/版本 OK")

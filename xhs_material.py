@@ -5,8 +5,10 @@
 用法见 SKILL.md / README.md。Python 3.10+，依赖 openpyxl、Pillow。
 """
 import argparse, asyncio, csv, io, json, re, shutil, subprocess, sys, time, urllib.parse, urllib.request, zipfile
-from datetime import date
+from datetime import date, datetime, timedelta
 from pathlib import Path
+
+VERSION = "2026.12.27.1"
 
 GROUPS = {"青年组": "青年组", "年轻组": "青年组", "青年": "青年组", "年轻": "青年组",
           "中年组": "中年组", "中年": "中年组"}
@@ -280,15 +282,25 @@ def cmd_extract(a):
     items = parse_items(read_rows(a.links))
     if not items: sys.exit("链接表里没有可用行（检查分类/链接列）")
     todo = []
+    seen_keys = set()
     for item in items:
         key = f"{item['分类']}-{item['序号']:02d}"
+        if key in seen_keys:
+            sys.exit(f"链接表里 {key} 重复了，一个序号只能对应一条笔记")
+        seen_keys.add(key)
         folder = batch / item["分类"] / f"{item['序号']:02d}"
         old = st["items"].get(key, {})
-        if old.get("status") == "done" and old.get("files") and \
+        link_changed = bool(old.get("链接")) and old["链接"].strip() != item["链接"].strip()
+        if old.get("status") == "done" and old.get("files") and not link_changed and \
                 all((folder / f).exists() for f in old["files"]):
             old.update({k: item[k] for k in ("话题", "二创标题", "二创文案", "链接") if item[k]})
             st["items"][key] = old
             print(f"跳过已完成 {key}（断点续跑）"); continue
+        if link_changed and old.get("files"):
+            for f in old["files"]:
+                fp = folder / f
+                if fp.exists(): fp.unlink()
+            print(f"链接已变更 {key}：清掉旧图，重新提取（换备选）")
         folder.mkdir(parents=True, exist_ok=True)
         todo.append((item, folder))
     async def run_real():
@@ -435,31 +447,95 @@ def cmd_ledger(a):
         w.writerow([a.date or date.today().strftime("%Y%m%d"), norm_group(a.group), a.topic.strip()])
     print(f"已记入话题账本：{a.topic}"); return 0
 
+def _parse_pub_date(v):
+    v = str(v or "").strip()
+    if not v: return None
+    if re.fullmatch(r"\d{10}", v) or re.fullmatch(r"\d{13}", v):
+        ts = int(v) / (1000 if len(v) == 13 else 1)
+        try: return datetime.fromtimestamp(ts).date()
+        except (OverflowError, OSError, ValueError): return None
+    m = re.search(r"(\d{4})[-/](\d{1,2})[-/](\d{1,2})", v)
+    if m:
+        try: return date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        except ValueError: return None
+    m = re.fullmatch(r"(\d{4})(\d{2})(\d{2})", v)
+    if m:
+        try: return date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        except ValueError: return None
+    return None
+
 def cmd_validate(a):
     batch = Path(a.batch).resolve(); st = load_state(batch); d = st.get("date") or batch.name
-    problems = []
+    problems, warnings = [], []
     xlsx = batch / f"{d}-小红书养号素材.xlsx"
     if xlsx.parent != batch or not xlsx.exists():
         problems.append(f"Excel 不在日期总文件夹根目录内或不存在：{xlsx}")
     items = list(st["items"].values())
+    plan = st.get("plan") or {}
     for g in ("青年组", "中年组"):
         done = [i for i in items if i["分类"] == g and i["status"] == "done"]
-        print(f"{g}：完成 {len(done)} 条")
+        target = plan.get(g)
+        print(f"{g}：完成 {len(done)} 条" + (f" / 计划 {target} 条" if target else ""))
+        if target and len(done) < target:
+            problems.append(f"{g} 只完成 {len(done)} 条，计划 {target} 条，缺 {target - len(done)} 条")
+        if target and len(done) > target:
+            warnings.append(f"{g} 完成 {len(done)} 条，比计划 {target} 条多")
+    # Excel 嵌图数量必须和完成条目的图片文件数对上
+    expected_imgs = sum(1 for it in items if it["status"] == "done"
+                        for f in it.get("files", []) if Path(f).suffix.lower() in IMG_EXT)
+    if xlsx.exists():
+        try:
+            from openpyxl import load_workbook
+            wb = load_workbook(xlsx)
+            ws = wb["素材汇总"] if "素材汇总" in wb.sheetnames else wb.active
+            if len(ws._images) != expected_imgs:
+                problems.append(f"Excel 嵌图 {len(ws._images)} 张，完成条目图片共 {expected_imgs} 张，对不上")
+        except Exception as e:
+            problems.append(f"Excel 打不开或嵌图读不了：{e}")
+    # zip 必须存在且含 Excel
+    zpath = batch.parent / f"{d}.zip"
+    if not zpath.exists():
+        problems.append(f"整包 zip 不存在：{zpath}")
+    else:
+        try:
+            names = zipfile.ZipFile(zpath).namelist()
+            if f"{d}/{xlsx.name}" not in names:
+                problems.append("zip 里没有日期总文件夹根目录下的 Excel")
+        except Exception as e:
+            problems.append(f"zip 打不开：{e}")
+    # 账本里往日用过的一模一样话题不许再用（本批当天记的除外）
+    ledger_old = {}
+    if a.ledger:
+        for r in ledger_rows(a.ledger):
+            t = (r.get("话题") or "").strip()
+            rd = re.sub(r"\D", "", str(r.get("日期") or ""))
+            if t and rd and rd != re.sub(r"\D", "", str(d)):
+                ledger_old[t] = rd
+    batch_date = _parse_pub_date(d)
     seen = {}
-    ledger_topics = {r.get("话题", "").strip() for r in ledger_rows(a.ledger)} if a.ledger else set()
     for it in items:
         key = f"{it['分类']}-{it['序号']:02d}"
         if not it.get("话题"): problems.append(f"{key} 缺真人性争议话题（必填，要贴图）")
         t = (it.get("话题") or "").strip()
         if t and t in seen: problems.append(f"{key} 话题与 {seen[t]} 一模一样：{t}")
         if t: seen[t] = key
+        if t and t in ledger_old:
+            problems.append(f"{key} 话题 {ledger_old[t]} 已用过，一模一样不许重复：{t}")
         if it["status"] == "done":
             imgs = [f for f in it.get("files", []) if Path(f).suffix.lower() in IMG_EXT]
             if not imgs: problems.append(f"{key} 没有图片")
             for f in it.get("files", []):
                 if not (batch / it["folder"] / f).exists(): problems.append(f"{key} 文件缺失 {f}")
+            if not (it.get("二创标题") or "").strip(): problems.append(f"{key} 缺二创标题")
+            if not (it.get("二创文案") or "").strip(): problems.append(f"{key} 缺二创文案")
+            pub = _parse_pub_date(it.get("发布时间"))
+            if pub is None:
+                warnings.append(f"{key} 发布时间拿不到，7天内没法自动核对，靠选图时人工确认")
+            elif batch_date and (pub < batch_date - timedelta(days=7) or pub > batch_date + timedelta(days=1)):
+                problems.append(f"{key} 发布时间 {pub} 不在批次日期 {batch_date} 的7天内")
         else:
             print(f"待补抓/跳过 {key}：{it.get('error', it['status'])}")
+    for w in warnings: print("提醒：", w)
     if problems:
         print("校验不通过："); [print(" -", p) for p in problems]; return 1
     print(f"校验通过。Excel 位置确认在日期总文件夹根目录：{xlsx}")
@@ -524,20 +600,47 @@ def cmd_setup(a):
         subprocess.run([sys.executable, "-m", "pip", "install", "requests"], check=True)
     if not a.skip_pip and (dest / "requirements.txt").exists():
         pip_install(dest / "requirements.txt")
-    print("setup 完成：AI 可以直接跑 run 了")
+    print(f"setup 完成（xhs-life-material {VERSION}）：AI 可以直接跑 run 了")
     return 0
 
 def cmd_run(a):
     """一条命令跑完整批：setup -> init -> extract -> finalize -> validate -> 输出文件夹+zip。"""
+    print(f"xhs-life-material {VERSION}")
     if not a.skip_setup:
         cmd_setup(a)
     d = a.date or date.today().strftime("%Y%m%d")
     batch = Path(a.out) / d
     if not (batch / ".batch-state.json").exists():
         cmd_init(a)
+    elif a.young or a.middle:
+        st = load_state(batch)
+        st["plan"] = {"青年组": a.young, "中年组": a.middle}
+        save_state(batch, st)
     links = a.links or str(batch / "links.csv")
     a.batch = str(batch); a.links = links
+    # 本批话题自动记进账本（执行 AI 忘了记也不漏），账本随成品包一起交付
+    ledger_path = Path(a.ledger)
+    try:
+        rows = ledger_rows(ledger_path)
+        known = {(r.get("话题") or "").strip() for r in rows}
+        new_rows = []
+        for it in parse_items(read_rows(links)):
+            t = (it.get("话题") or "").strip()
+            if t and t not in known:
+                new_rows.append([d, it["分类"], t]); known.add(t)
+        if new_rows:
+            with ledger_path.open("a", encoding="utf-8-sig", newline="") as f:
+                w = csv.writer(f)
+                if not rows: w.writerow(["日期", "分类", "话题"])
+                w.writerows(new_rows)
+            print(f"话题账本新增 {len(new_rows)} 条：{ledger_path}")
+    except FileNotFoundError:
+        pass
     cmd_extract(a)
+    if ledger_path.exists():
+        target = batch / "topics-ledger.csv"
+        if ledger_path.resolve() != target.resolve():
+            shutil.copyfile(ledger_path, target)
     a.no_zip = False
     cmd_finalize(a)
     rc = cmd_validate(a)
@@ -547,6 +650,7 @@ def cmd_run(a):
 
 def main():
     ap = argparse.ArgumentParser(description="小红书生活素材 Skill+CLI")
+    ap.add_argument("--version", action="version", version=f"xhs-life-material {VERSION}")
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("init"); p.add_argument("--date"); p.add_argument("--out", default=".")
     p.add_argument("--young", type=int); p.add_argument("--middle", type=int); p.set_defaults(fn=cmd_init)
