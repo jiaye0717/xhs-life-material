@@ -8,7 +8,7 @@ import argparse, asyncio, csv, io, json, re, shutil, subprocess, sys, time, urll
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
-VERSION = "2026.12.30.1"
+VERSION = "2026.12.30.2"
 
 GROUPS = {"青年组": "青年组", "年轻组": "青年组", "青年": "青年组", "年轻": "青年组",
           "中年组": "中年组", "中年": "中年组"}
@@ -122,9 +122,9 @@ def mock_extract(item, folder):
         img = Image.new("RGB", (900, 1200), (200 + i * 15, 180, 160))
         ImageDraw.Draw(img).text((40, 40), f"MOCK {item['分类']} {item['序号']:02d}-{i}", fill=(60, 40, 30))
         img.save(p, quality=90); files.append(p.name)
-    if item["序号"] == 1:  # 模拟实况图：图片+mp4
-        (folder / "01_live.mp4").write_bytes(b"\x00\x00\x00\x18ftypmp42mock-live")
-        files.append("01_live.mp4")
+    if item["序号"] == 1:  # 模拟实况图：01.jpg + 01.MOV 同名配对（爱思助手格式）
+        (folder / "01.MOV").write_bytes(b"\x00\x00\x00\x18ftypmp42mock-live")
+        files.append("01.MOV")
     return {"作品类型": "图文", "原标题": f"模拟原标题{item['序号']}",
             "原文案": "模拟原文案，真实运行时这里是笔记正文。", "原标签": "生活 日常",
             "发布时间": "2026-12-26_10:00:00", "作者": "mock作者", "files": files}
@@ -149,7 +149,7 @@ async def real_extract_all(items_todo, a, batch, st):
         for item, folder in items_todo:
             yield item, folder, await xhs.extract(item["链接"], download=False)
 
-def download(url, dest):
+def download(url, dest, force_ext=None):
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130 Safari/537.36",
         "Referer": "https://www.xiaohongshu.com/"}
@@ -167,11 +167,22 @@ def download(url, dest):
     ext = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp",
            "video/mp4": ".mp4"}.get(ctype) or Path(url.split("?")[0]).suffix.lower() or ".jpg"
     if ext not in IMG_EXT and ext != ".mp4": ext = ".jpg"
-    p = dest.with_suffix(ext); p.write_bytes(data); return p
+    if force_ext: ext = force_ext
+    p = Path(str(dest) + ext); p.write_bytes(data); return p
+
+def ensure_jpg(path):
+    """实况配对图必须是 .jpg（爱思助手认 xxx.jpg + xxx.MOV 同名配对）。"""
+    if path.suffix == ".jpg":
+        return path
+    from PIL import Image
+    out = path.with_suffix(".jpg")
+    Image.open(path).convert("RGB").save(out, quality=95)
+    path.unlink()
+    return out
 
 def ensure_video_cover(folder, files):
     """视频条目必须有 mp4 + 封面图：引擎没给封面就用 ffmpeg 抽一帧，都没有就报错进待补抓。"""
-    mp4s = [f for f in files if f.lower().endswith(".mp4") and "_live" not in f]
+    mp4s = [f for f in files if Path(f).stem.startswith("video") and Path(f).suffix.lower() in (".mp4", ".mov")]
     if not mp4s:
         raise RuntimeError("视频条目没下载到 mp4")
     if any(Path(f).stem == "cover" for f in files):
@@ -219,7 +230,10 @@ def save_real(data, folder, allow_video):
         files.append(p.name)
         live = lives[i - 1] if i - 1 < len(lives) else None
         if live:
-            lp = download(live, folder / f"{i:02d}_live")
+            jpg = ensure_jpg(p)
+            if jpg.name != p.name:
+                files[files.index(p.name)] = jpg.name
+            lp = download(live, folder / f"{i:02d}", force_ext=".MOV")
             files.append(lp.name)
     if not files: raise RuntimeError("没下载到任何文件")
     if typ == "视频":
@@ -269,7 +283,7 @@ def toolpro_extract(link, folder, allow_video, want_video=False):
             "发布时间": str(m.get("create_time") or ""), "作者": m.get("author") or ""}
     if meta["作品类型"] == "视频" and not allow_video:
         meta["files"] = []; return meta
-    def dl(item, dest):
+    def dl(item, dest, force_ext=None):
         sg = item.get("signed") or {}
         if sg.get("u"):
             url = TOOLPRO_URL + "?action=download&u=" + urllib.parse.quote(sg["u"]) + \
@@ -277,7 +291,7 @@ def toolpro_extract(link, folder, allow_video, want_video=False):
         else:
             url = item.get("url") or ""
         if not url: raise RuntimeError("解析站没给下载地址")
-        return download(url, dest)
+        return download(url, dest, force_ext=force_ext)
     files = []
     if meta["作品类型"] == "视频" and origs:
         files.append(dl(origs[0], folder / "cover").name)
@@ -287,7 +301,11 @@ def toolpro_extract(link, folder, allow_video, want_video=False):
         for i, im in enumerate(origs, 1):
             files.append(dl(im, folder / f"{i:02d}").name)
     for i, lv in enumerate(lives, 1):
-        try: files.append(dl(lv, folder / f"{i:02d}_live").name)
+        try:
+            if i - 1 < len(files) and Path(files[i - 1]).suffix.lower() in IMG_EXT:
+                jpg = ensure_jpg(folder / files[i - 1])
+                files[i - 1] = jpg.name
+            files.append(dl(lv, folder / f"{i:02d}", force_ext=".MOV").name)
         except Exception: pass
     if allow_video:
         for i, v in enumerate(videos, 1):
@@ -586,11 +604,16 @@ def cmd_validate(a):
             is_video = it.get("类型") == "视频" or it.get("作品类型") == "视频"
             if is_video:
                 vids = [f for f in it.get("files", [])
-                        if f.lower().endswith(".mp4") and "_live" not in f]
+                        if Path(f).stem.startswith("video") and Path(f).suffix.lower() in (".mp4", ".mov")]
                 if not vids: problems.append(f"{key} 是视频条目但没有 mp4 文件")
                 if not imgs: problems.append(f"{key} 是视频条目但没有封面图")
             elif not imgs:
                 problems.append(f"{key} 没有图片")
+            for f in it.get("files", []):
+                if f.endswith(".MOV") and f"{Path(f).stem}.jpg" not in it.get("files", []):
+                    problems.append(f"{key} 实况 {f} 缺同名 jpg 配对（爱思助手认 xxx.jpg+xxx.MOV）")
+                if "_live" in f:
+                    problems.append(f"{key} 实况命名还是旧格式 {f}，应为同名 xxx.jpg+xxx.MOV")
             for f in it.get("files", []):
                 if not (batch / it["folder"] / f).exists(): problems.append(f"{key} 文件缺失 {f}")
             if not (it.get("二创标题") or "").strip(): problems.append(f"{key} 缺二创标题")

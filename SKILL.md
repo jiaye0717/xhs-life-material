@@ -1,12 +1,12 @@
 ---
 name: xhs-life-material
-version: 2026.12.30.1
+version: 2026.12.30.2
 description: 小红书生活帖素材采集：出真人性争议话题、本地浏览器搜7天内最新图文、CLI提取无水印原图、二创、交付日期文件夹+嵌图Excel。豆包/Muse/WorkBuddy等任何AI通用。
 ---
 
 # 小红书生活素材 Skill（说明书）
 
-版本 2026.12.30.1（新增视频素材支持）。执行 AI 开工先报版本号（`python xhs_material.py --version`），
+版本 2026.12.30.2（视频素材支持；实况按爱思助手格式同名 xxx.jpg+xxx.MOV）。执行 AI 开工先报版本号（`python xhs_material.py --version`），
 和本文件版本对不上就先更新技能包，不许拿旧版跑。
 
 S看书，C敲字：本文件是说明书，`xhs_material.py` 是干活的 CLI 工具。
@@ -82,7 +82,10 @@ AI 把链接和二创都填好后，**一条命令跑完整批**（自动 setup�
 python xhs_material.py run --date 20261226 --out . --young 10 --middle 10 --links 20261226\links.csv
 ```
 
-- 提取的是**无水印原图文件**，不是浏览器截图。动图（实况）输出图片+mp4。
+- 提取的是**无水印原图文件**，不是浏览器截图。实况图必须同名配对保存：
+  `xxx.jpg` + `xxx.MOV`（如 `01.jpg` + `01.MOV`，MOV 大写），只有这种格式
+  爱思助手导入才认成实况；不许 `01_live.mp4` 这类旧命名。CLI 已按此保存，
+  执行 AI 手动处理实况时也照此命名。
 - 视频条目输出 `video01.mp4` + `cover.jpg` 封面（引擎没给封面时 CLI 用 ffmpeg 抽一帧，
   都拿不到进待补抓）。标了视频却提取到图文、或反过来，整条进待补抓换备选，不许凑。
 - 逐张检查下载的图：作者自己加在图里的文字/ID水印下载也去不掉，

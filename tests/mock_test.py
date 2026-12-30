@@ -33,7 +33,7 @@ with tempfile.TemporaryDirectory() as td:
     xlsx = batch / "20261226-小红书养号素材.xlsx"
     assert xlsx.exists() and xlsx.parent == batch, xlsx
     assert (batch / "青年组" / "01").is_dir() and (batch / "中年组" / "01").is_dir()
-    assert (batch / "青年组" / "01" / "01_live.mp4").exists(), "实况mp4缺失"
+    assert (batch / "青年组" / "01" / "01.jpg").exists() and (batch / "青年组" / "01" / "01.MOV").exists(), "实况同名jpg+MOV配对缺失"
     from openpyxl import load_workbook
     wb = load_workbook(xlsx)
     ws = wb["素材汇总"]
@@ -59,7 +59,7 @@ with tempfile.TemporaryDirectory() as td:
     run("finalize","--batch",str(batch))
     run("validate","--batch",str(batch),"--ledger",str(td/"ledger.csv"))
     # run 整批：自动记账本、账本随包、版本号
-    out=run("--version"); assert "2026.12.30.1" in out, out
+    out=run("--version"); assert "2026.12.30.2" in out, out
     td2=td/"run-case"; td2.mkdir()
     (td2/"links.csv").write_text(
         "分类,序号,类型,真人性争议话题,场景词,链接,二创标题,二创文案\n"
