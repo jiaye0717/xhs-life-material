@@ -59,18 +59,30 @@ with tempfile.TemporaryDirectory() as td:
     run("finalize","--batch",str(batch))
     run("validate","--batch",str(batch),"--ledger",str(td/"ledger.csv"))
     # run 整批：自动记账本、账本随包、版本号
-    out=run("--version"); assert "2026.12.27.1" in out, out
+    out=run("--version"); assert "2026.12.30.1" in out, out
     td2=td/"run-case"; td2.mkdir()
     (td2/"links.csv").write_text(
-        "分类,序号,真人性争议话题,场景词,链接,二创标题,二创文案\n"
-        "青年组,1,周末躺平还是出门？,周末,https://www.xiaohongshu.com/explore/mockA?xsec_token=t,标题A,文案A\n"
-        "中年组,1,老房子卖掉还是留着？,老房子,https://www.xiaohongshu.com/explore/mockB?xsec_token=t,标题B,文案B\n",
+        "分类,序号,类型,真人性争议话题,场景词,链接,二创标题,二创文案\n"
+        "青年组,1,图文,周末躺平还是出门？,周末,https://www.xiaohongshu.com/explore/mockA?xsec_token=t,标题A,文案A\n"
+        "青年组,2,视频,下班先做饭还是先躺会儿？,下班,https://www.xiaohongshu.com/explore/mockV?xsec_token=t,标题V,文案V\n"
+        "中年组,1,图文,老房子卖掉还是留着？,老房子,https://www.xiaohongshu.com/explore/mockB?xsec_token=t,标题B,文案B\n",
         encoding="utf-8-sig")
-    run("run","--skip-setup","--mock","--date","20261227","--out",str(td2),
-        "--young","1","--middle","1","--links",str(td2/"links.csv"),
+    out=run("run","--skip-setup","--mock","--date","20261227","--out",str(td2),
+        "--young","2","--middle","1","--links",str(td2/"links.csv"),
         "--ledger",str(td2/"ledger.csv"))
+    assert "其中视频完成 1 条" in out, out
+    vdir=td2/"20261227"/"青年组"/"02"
+    assert (vdir/"video01.mp4").exists() and (vdir/"cover.jpg").exists(), list(vdir.iterdir())
     led=(td2/"ledger.csv").read_text(encoding="utf-8-sig")
-    assert "周末躺平还是出门？" in led and "老房子卖掉还是留着？" in led, led
+    assert "周末躺平还是出门？" in led and "老房子卖掉还是留着？" in led and "下班先做饭还是先躺会儿？" in led, led
     names=zipfile.ZipFile(td2/"20261227.zip").namelist()
     assert "20261227/topics-ledger.csv" in names, names
-    print("\n全部模拟测试通过：结构/Excel位置/嵌图/待补抓/续跑/换备选重提/账本自动记账随包/版本 OK")
+    # 插件兜底导入：蜗牛/猫抓下的 mp4 进批次
+    dummy=td2/"plugin-download.mp4"; dummy.write_bytes(b"\x00\x00\x00\x18ftypmp42plugin")
+    out=run("import-video","--batch",str(td2/"20261227"),"--links",str(td2/"links.csv"),
+            "--group","青年组","--index","2","--file",str(dummy),
+            "--cover",str(vdir/"cover.jpg"))
+    assert "已导入 青年组-02" in out, out
+    run("finalize","--batch",str(td2/"20261227"))
+    run("validate","--batch",str(td2/"20261227"),"--ledger",str(td2/"ledger.csv"))
+    print("\n全部模拟测试通过：结构/Excel位置/嵌图/待补抓/续跑/换备选重提/账本自动记账随包/视频mp4+封面/版本 OK")

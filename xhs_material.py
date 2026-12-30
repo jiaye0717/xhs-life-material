@@ -8,7 +8,7 @@ import argparse, asyncio, csv, io, json, re, shutil, subprocess, sys, time, urll
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
-VERSION = "2026.12.27.1"
+VERSION = "2026.12.30.1"
 
 GROUPS = {"青年组": "青年组", "年轻组": "青年组", "青年": "青年组", "年轻": "青年组",
           "中年组": "中年组", "中年": "中年组"}
@@ -18,7 +18,7 @@ ALIASES = {
     "话题": ["真人性争议话题", "争议话题", "话题", "topic"],
     "链接": ["链接", "分享链接", "笔记链接", "url", "link"],
     "二创标题": ["二创标题"], "二创文案": ["二创文案"],
-    "场景词": ["场景词", "搜索词", "关键词"],
+    "场景词": ["场景词", "搜索词", "关键词"], "类型": ["类型", "素材类型", "type"],
 }
 
 def norm_group(v):
@@ -77,7 +77,9 @@ def parse_items(rows):
         counters[group] = counters.get(group, 0) + 1
         idx = int(re.sub(r"\D", "", idx_raw) or counters[group])
         counters[group] = max(counters[group], idx)
+        typ_raw = pick(row, "类型").lower()
         items.append({"分类": group, "序号": idx, "话题": pick(row, "话题"),
+                      "类型": "视频" if typ_raw in ("视频", "video", "mp4") else "图文",
                       "链接": link, "二创标题": pick(row, "二创标题"),
                       "二创文案": pick(row, "二创文案"), "场景词": pick(row, "场景词")})
     return items
@@ -93,8 +95,9 @@ def cmd_init(a):
     save_state(batch, st)
     tpl = batch / "links.csv"
     if not tpl.exists():
-        tpl.write_text("分类,序号,真人性争议话题,场景词,链接,二创标题,二创文案\n"
-                       "青年组,1,示例话题（改掉）,场景词,https://www.xiaohongshu.com/explore/xxx?xsec_token=xxx,,\n",
+        tpl.write_text("分类,序号,类型,真人性争议话题,场景词,链接,二创标题,二创文案\n"
+                       "青年组,1,图文,示例话题（改掉）,场景词,https://www.xiaohongshu.com/explore/xxx?xsec_token=xxx,,\n"
+                       "青年组,2,视频,示例视频话题（改掉）,场景词,https://www.xiaohongshu.com/explore/xxx?xsec_token=xxx,,\n",
                        encoding="utf-8-sig")
     print(f"批次已建：{batch}（青年组/中年组/ + links.csv 模板）")
     print(f"Excel 将生成在日期总文件夹根目录：{batch / (d + '-小红书养号素材.xlsx')}")
@@ -104,9 +107,15 @@ def cmd_init(a):
 def mock_extract(item, folder):
     from PIL import Image, ImageDraw
     if "fail" in item["链接"]: raise RuntimeError("模拟失败：链接无token/笔记不存在")
-    if "video" in item["链接"]:
-        return {"作品类型": "视频", "原标题": "模拟视频笔记", "原文案": "", "原标签": "",
-                "发布时间": "", "作者": "mock", "files": []}
+    if item.get("类型") == "视频" or "video" in item["链接"]:
+        from PIL import Image, ImageDraw
+        img = Image.new("RGB", (900, 1200), (180, 200, 220))
+        ImageDraw.Draw(img).text((40, 40), "MOCK VIDEO COVER", fill=(60, 40, 30))
+        img.save(folder / "cover.jpg", quality=90)
+        (folder / "video01.mp4").write_bytes(b"\x00\x00\x00\x18ftypmp42mock-video")
+        return {"作品类型": "视频", "原标题": "模拟视频笔记", "原文案": "模拟视频文案",
+                "原标签": "生活 日常", "发布时间": "2026-12-26_10:00:00",
+                "作者": "mock作者", "files": ["cover.jpg", "video01.mp4"]}
     files = []
     for i in range(1, 4):
         p = folder / f"{i:02d}.jpg"
@@ -160,6 +169,26 @@ def download(url, dest):
     if ext not in IMG_EXT and ext != ".mp4": ext = ".jpg"
     p = dest.with_suffix(ext); p.write_bytes(data); return p
 
+def ensure_video_cover(folder, files):
+    """视频条目必须有 mp4 + 封面图：引擎没给封面就用 ffmpeg 抽一帧，都没有就报错进待补抓。"""
+    mp4s = [f for f in files if f.lower().endswith(".mp4") and "_live" not in f]
+    if not mp4s:
+        raise RuntimeError("视频条目没下载到 mp4")
+    if any(Path(f).stem == "cover" for f in files):
+        return files
+    imgs = [f for f in files if Path(f).suffix.lower() in IMG_EXT]
+    if imgs:
+        shutil.copyfile(folder / imgs[0], folder / "cover.jpg")
+        return files + ["cover.jpg"]
+    ff = shutil.which("ffmpeg")
+    if ff:
+        r = subprocess.run([ff, "-y", "-ss", "1", "-i", str(folder / mp4s[0]),
+                            "-frames:v", "1", str(folder / "cover.jpg")],
+                           capture_output=True, text=True)
+        if r.returncode == 0 and (folder / "cover.jpg").exists():
+            return files + ["cover.jpg"]
+    raise RuntimeError("视频没拿到封面图（引擎未返回封面且无 ffmpeg 抽帧）")
+
 def save_real(data, folder, allow_video):
     if isinstance(data, list):  # XHS-Downloader extract 返回列表
         data = next((x for x in data if isinstance(x, dict) and x), None)
@@ -177,6 +206,15 @@ def save_real(data, folder, allow_video):
     files = []
     for i, u in enumerate(urls, 1):
         if not u: continue
+        if typ == "视频":
+            p = download(u, folder / "video01")
+            if p.suffix.lower() in IMG_EXT:  # 视频笔记的封面图
+                cover = folder / "cover.jpg"
+                if cover.exists(): p.unlink()
+                else: p.rename(cover); files.append(cover.name)
+            else:
+                files.append(p.name)
+            continue
         p = download(u, folder / f"{i:02d}")
         files.append(p.name)
         live = lives[i - 1] if i - 1 < len(lives) else None
@@ -184,6 +222,8 @@ def save_real(data, folder, allow_video):
             lp = download(live, folder / f"{i:02d}_live")
             files.append(lp.name)
     if not files: raise RuntimeError("没下载到任何文件")
+    if typ == "视频":
+        files = ensure_video_cover(folder, files)
     meta["files"] = files
     return meta
 
@@ -191,7 +231,7 @@ def save_real(data, folder, allow_video):
 # ---------- 第三方解析站引擎（云端投链接，解析站服务器去取，不直连小红书） ----------
 TOOLPRO_URL = "https://www.toolpro.cc/tool/xiaohongshu-parser"
 
-def toolpro_extract(link, folder, allow_video):
+def toolpro_extract(link, folder, allow_video, want_video=False):
     """把链接投给 ToolPro 解析站（免费、无需注册），拿无水印原图/实况/文案。
     解析站服务器直连小红书，本机只和解析站说话，海外出口不直连小红书。"""
     headers = {
@@ -223,7 +263,7 @@ def toolpro_extract(link, folder, allow_video):
     d = j.get("data") or {}; m = d.get("meta") or {}
     origs = [x for x in (d.get("images") or []) if "原图" in str(x.get("label", ""))]
     videos = d.get("videos") or []; lives = d.get("live") or []
-    meta = {"作品类型": "视频" if videos and not origs else "图文",
+    meta = {"作品类型": "视频" if videos and (want_video or not origs) else "图文",
             "原标题": m.get("title") or "", "原文案": m.get("desc") or m.get("pure_desc") or "",
             "原标签": " ".join("#" + t for t in (m.get("hashtags") or [])),
             "发布时间": str(m.get("create_time") or ""), "作者": m.get("author") or ""}
@@ -239,15 +279,22 @@ def toolpro_extract(link, folder, allow_video):
         if not url: raise RuntimeError("解析站没给下载地址")
         return download(url, dest)
     files = []
-    for i, im in enumerate(origs, 1):
-        files.append(dl(im, folder / f"{i:02d}").name)
+    if meta["作品类型"] == "视频" and origs:
+        files.append(dl(origs[0], folder / "cover").name)
+        if Path(files[0]).stem != "cover":
+            (folder / files[0]).rename(folder / "cover.jpg"); files[0] = "cover.jpg"
+    else:
+        for i, im in enumerate(origs, 1):
+            files.append(dl(im, folder / f"{i:02d}").name)
     for i, lv in enumerate(lives, 1):
         try: files.append(dl(lv, folder / f"{i:02d}_live").name)
         except Exception: pass
     if allow_video:
         for i, v in enumerate(videos, 1):
             files.append(dl(v, folder / f"video{i:02d}").name)
-    if not files: raise RuntimeError("解析站没返回原图")
+    if not files: raise RuntimeError("解析站没返回原图/视频")
+    if meta["作品类型"] == "视频":
+        files = ensure_video_cover(folder, files)
     meta["files"] = files
     return meta
 
@@ -273,7 +320,9 @@ def wanyi_extract(link, folder, allow_video):
         files.append(download(im.get("url_png") or im.get("url_webp"), folder / f"{i:02d}").name)
     if allow_video and r.get("url"):
         files.append(download(r["url"], folder / "video01").name)
-    if not files: raise RuntimeError("wanyi 没返回图片")
+    if not files: raise RuntimeError("wanyi 没返回图片/视频")
+    if meta["作品类型"] == "视频":
+        files = ensure_video_cover(folder, files)
     meta["files"] = files
     return meta
 
@@ -281,6 +330,9 @@ def cmd_extract(a):
     batch = Path(a.batch); st = load_state(batch)
     items = parse_items(read_rows(a.links))
     if not items: sys.exit("链接表里没有可用行（检查分类/链接列）")
+    if any(it.get("类型") == "视频" for it in items) and not a.allow_video:
+        a.allow_video = True
+        print("链接表里有视频条目，自动开启视频提取")
     todo = []
     seen_keys = set()
     for item in items:
@@ -293,7 +345,7 @@ def cmd_extract(a):
         link_changed = bool(old.get("链接")) and old["链接"].strip() != item["链接"].strip()
         if old.get("status") == "done" and old.get("files") and not link_changed and \
                 all((folder / f).exists() for f in old["files"]):
-            old.update({k: item[k] for k in ("话题", "二创标题", "二创文案", "链接") if item[k]})
+            old.update({k: item[k] for k in ("话题", "二创标题", "二创文案", "链接", "类型") if item[k]})
             st["items"][key] = old
             print(f"跳过已完成 {key}（断点续跑）"); continue
         if link_changed and old.get("files"):
@@ -311,7 +363,7 @@ def cmd_extract(a):
         remain = []
         for item, folder in todo:
             try:
-                results.append((item, folder, toolpro_extract(item["链接"], folder, a.allow_video), None))
+                results.append((item, folder, toolpro_extract(item["链接"], folder, a.allow_video, item.get("类型") == "视频"), None))
                 print(f"解析站提取成功 {item['分类']}-{item['序号']:02d}")
             except Exception as e:
                 print(f"解析站失败 {item['分类']}-{item['序号']:02d}：{e}，换 GitHub 去水印工具 wanyi 再试")
@@ -343,6 +395,12 @@ def cmd_extract(a):
         if err:
             rec.update(status="failed", error=err, files=[])
             print(f"失败 {key}：{err}（进待补抓，不卡整批）")
+        elif item.get("类型") == "视频" and meta.get("作品类型") != "视频":
+            rec.update(status="failed", error="标了视频但提取到的是图文，换一条视频笔记", files=[])
+            print(f"失败 {key}：标了视频但提取到图文（进待补抓）")
+        elif item.get("类型") != "视频" and meta.get("作品类型") == "视频" and a.allow_video:
+            rec.update(status="failed", error="标了图文但提取到的是视频，换一条图文笔记或改类型", files=[])
+            print(f"失败 {key}：标了图文但提取到视频（进待补抓）")
         elif meta["作品类型"] == "视频" and not a.allow_video:
             rec.update(status="skipped-video", **meta)
             print(f"跳过纯视频 {key}（默认不提取，--allow-video 可开）")
@@ -373,19 +431,20 @@ def cmd_finalize(a):
     import tempfile
     items = sorted(st["items"].values(), key=lambda x: (x["分类"], x["序号"]))
     wb = Workbook(); ws = wb.active; ws.title = "素材汇总"
-    head = ["序号", "分类", "图片预览", "真人性争议话题", "二创标题", "二创文案", "图片文件夹"]
+    head = ["序号", "分类", "类型", "图片预览（视频为封面）", "真人性争议话题", "二创标题", "二创文案", "图片文件夹"]
     ws.append(head)
     for c in ws[1]: c.font = Font(bold=True)
-    widths = [8, 10, 34, 34, 28, 52, 18]
+    widths = [8, 10, 8, 34, 34, 28, 52, 18]
     for i, w in enumerate(widths, 1): ws.column_dimensions[chr(64 + i)].width = w
     with tempfile.TemporaryDirectory() as td:
         row = 2; n = 0
         for it in items:
             if it["status"] != "done": continue
             ws.cell(row, 1, it["序号"]); ws.cell(row, 2, it["分类"])
-            ws.cell(row, 4, it.get("话题", "")); ws.cell(row, 5, it.get("二创标题", ""))
-            ws.cell(row, 6, it.get("二创文案", "")); ws.cell(row, 7, it["folder"])
-            for c in range(1, 8):
+            ws.cell(row, 3, it.get("类型") or it.get("作品类型") or "图文")
+            ws.cell(row, 5, it.get("话题", "")); ws.cell(row, 6, it.get("二创标题", ""))
+            ws.cell(row, 7, it.get("二创文案", "")); ws.cell(row, 8, it["folder"])
+            for c in range(1, 9):
                 ws.cell(row, c).alignment = Alignment(wrap_text=True, vertical="top")
             y, total_h = 0, 0
             for f in it.get("files", []):
@@ -395,7 +454,7 @@ def cmd_finalize(a):
                 xi = XLImage(str(tp)); xi.width, xi.height = w // 2, h // 2
                 from openpyxl.drawing.spreadsheet_drawing import OneCellAnchor, AnchorMarker
                 from openpyxl.drawing.xdr import XDRPositiveSize2D
-                xi.anchor = OneCellAnchor(_from=AnchorMarker(col=2, colOff=0, row=row - 1,
+                xi.anchor = OneCellAnchor(_from=AnchorMarker(col=3, colOff=0, row=row - 1,
                                                             rowOff=int(y * 9525)),
                                           ext=XDRPositiveSize2D(cx=int(xi.width * 9525),
                                                                 cy=int(xi.height * 9525)))
@@ -403,11 +462,12 @@ def cmd_finalize(a):
             ws.row_dimensions[row].height = max(90, total_h * 0.75)
             row += 1
         ws2 = wb.create_sheet("内部信息")
-        ws2.append(["序号", "分类", "原标题", "原文案", "原标签", "链接", "发布时间", "作者", "状态"])
+        ws2.append(["序号", "分类", "类型", "原标题", "原文案", "原标签", "链接", "发布时间", "作者", "文件", "状态"])
         for it in items:
-            ws2.append([it["序号"], it["分类"], it.get("原标题", ""), it.get("原文案", ""),
+            ws2.append([it["序号"], it["分类"], it.get("类型") or it.get("作品类型") or "图文",
+                        it.get("原标题", ""), it.get("原文案", ""),
                         it.get("原标签", ""), it.get("链接", ""), it.get("发布时间", ""),
-                        it.get("作者", ""), it["status"]])
+                        it.get("作者", ""), " ".join(it.get("files", [])), it["status"]])
         ws3 = wb.create_sheet("待补抓")
         ws3.append(["序号", "分类", "真人性争议话题", "链接", "原因"])
         for it in items:
@@ -523,7 +583,14 @@ def cmd_validate(a):
             problems.append(f"{key} 话题 {ledger_old[t]} 已用过，一模一样不许重复：{t}")
         if it["status"] == "done":
             imgs = [f for f in it.get("files", []) if Path(f).suffix.lower() in IMG_EXT]
-            if not imgs: problems.append(f"{key} 没有图片")
+            is_video = it.get("类型") == "视频" or it.get("作品类型") == "视频"
+            if is_video:
+                vids = [f for f in it.get("files", [])
+                        if f.lower().endswith(".mp4") and "_live" not in f]
+                if not vids: problems.append(f"{key} 是视频条目但没有 mp4 文件")
+                if not imgs: problems.append(f"{key} 是视频条目但没有封面图")
+            elif not imgs:
+                problems.append(f"{key} 没有图片")
             for f in it.get("files", []):
                 if not (batch / it["folder"] / f).exists(): problems.append(f"{key} 文件缺失 {f}")
             if not (it.get("二创标题") or "").strip(): problems.append(f"{key} 缺二创标题")
@@ -535,12 +602,48 @@ def cmd_validate(a):
                 problems.append(f"{key} 发布时间 {pub} 不在批次日期 {batch_date} 的7天内")
         else:
             print(f"待补抓/跳过 {key}：{it.get('error', it['status'])}")
+    vid_done = sum(1 for i in items if i["status"] == "done"
+                   and (i.get("类型") == "视频" or i.get("作品类型") == "视频"))
+    if vid_done: print(f"其中视频完成 {vid_done} 条（mp4+封面）")
     for w in warnings: print("提醒：", w)
     if problems:
         print("校验不通过："); [print(" -", p) for p in problems]; return 1
     print(f"校验通过。Excel 位置确认在日期总文件夹根目录：{xlsx}")
     return 0
 
+
+def cmd_import_video(a):
+    """浏览器插件（蜗牛/猫抓）手动嗅探下载的视频，导入批次对应编号文件夹。"""
+    batch = Path(a.batch); st = load_state(batch)
+    items = parse_items(read_rows(a.links))
+    group = norm_group(a.group)
+    item = next((it for it in items if it["分类"] == group and it["序号"] == a.index), None)
+    if not item:
+        sys.exit(f"链接表里没有 {group}-{a.index:02d}")
+    src = Path(a.file)
+    if not src.exists() or src.suffix.lower() != ".mp4":
+        sys.exit(f"视频文件不存在或不是 mp4：{src}")
+    folder = batch / group / f"{a.index:02d}"
+    folder.mkdir(parents=True, exist_ok=True)
+    if src.resolve() != (folder / "video01.mp4").resolve():
+        shutil.copyfile(src, folder / "video01.mp4")
+    files = ["video01.mp4"]
+    if a.cover:
+        cov = Path(a.cover)
+        if not cov.exists(): sys.exit(f"封面文件不存在：{cov}")
+        if cov.resolve() != (folder / "cover.jpg").resolve():
+            shutil.copyfile(cov, folder / "cover.jpg")
+        files.append("cover.jpg")
+    files = ensure_video_cover(folder, files)
+    key = f"{group}-{a.index:02d}"
+    old = st["items"].get(key, {})
+    rec = {**old, **item, "folder": f"{group}/{a.index:02d}",
+           "作品类型": "视频", "status": "done", "files": files}
+    rec.pop("error", None)
+    st["items"][key] = rec
+    save_state(batch, st)
+    print(f"已导入 {key}：video01.mp4 + 封面，接着跑 finalize + validate")
+    return 0
 
 # ---------- setup / run（AI 一键执行，用户只登录） ----------
 XHS_ZIP_URL = "https://codeload.github.com/JoeanAmier/XHS-Downloader/zip/refs/heads/master"
@@ -600,6 +703,8 @@ def cmd_setup(a):
         subprocess.run([sys.executable, "-m", "pip", "install", "requests"], check=True)
     if not a.skip_pip and (dest / "requirements.txt").exists():
         pip_install(dest / "requirements.txt")
+    print("ffmpeg 已检测到，视频封面可抽帧" if shutil.which("ffmpeg")
+          else "提醒：没检测到 ffmpeg，视频封面靠提取发动机返回，拿不到的视频会进待补抓")
     print(f"setup 完成（xhs-life-material {VERSION}）：AI 可以直接跑 run 了")
     return 0
 
@@ -666,6 +771,10 @@ def main():
     p = sub.add_parser("ledger"); p.add_argument("action", choices=["check", "add"])
     p.add_argument("--ledger", default="topics-ledger.csv"); p.add_argument("--topic", required=True)
     p.add_argument("--group", default="青年组"); p.add_argument("--date"); p.set_defaults(fn=cmd_ledger)
+    p = sub.add_parser("import-video"); p.add_argument("--batch", required=True)
+    p.add_argument("--links", required=True); p.add_argument("--group", required=True)
+    p.add_argument("--index", type=int, required=True); p.add_argument("--file", required=True)
+    p.add_argument("--cover"); p.set_defaults(fn=cmd_import_video)
     p = sub.add_parser("setup"); p.add_argument("--skip-pip", action="store_true")
     p.set_defaults(fn=cmd_setup)
     p = sub.add_parser("run"); p.add_argument("--date"); p.add_argument("--out", default=".")
