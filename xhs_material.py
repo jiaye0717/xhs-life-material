@@ -8,7 +8,7 @@ import argparse, asyncio, csv, io, json, re, shutil, subprocess, sys, time, urll
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
-VERSION = "2026.12.30.2"
+VERSION = "2026.12.31.1"
 
 GROUPS = {"青年组": "青年组", "年轻组": "青年组", "青年": "青年组", "年轻": "青年组",
           "中年组": "中年组", "中年": "中年组"}

@@ -59,7 +59,7 @@ with tempfile.TemporaryDirectory() as td:
     run("finalize","--batch",str(batch))
     run("validate","--batch",str(batch),"--ledger",str(td/"ledger.csv"))
     # run 整批：自动记账本、账本随包、版本号
-    out=run("--version"); assert "2026.12.30.2" in out, out
+    out=run("--version"); assert "2026.12.31.1" in out, out
     td2=td/"run-case"; td2.mkdir()
     (td2/"links.csv").write_text(
         "分类,序号,类型,真人性争议话题,场景词,链接,二创标题,二创文案\n"
