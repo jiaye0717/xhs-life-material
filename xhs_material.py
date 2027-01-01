@@ -8,7 +8,7 @@ import argparse, asyncio, csv, io, json, re, shutil, subprocess, sys, time, urll
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
-VERSION = "2026.12.31.3"
+VERSION = "2027.01.01.1"
 
 GROUPS = {"青年组": "青年组", "年轻组": "青年组", "青年": "青年组", "年轻": "青年组",
           "中年组": "中年组", "中年": "中年组"}
@@ -118,10 +118,12 @@ def mock_extract(item, folder):
                 "作者": "mock作者", "files": ["cover.jpg", "video01.mp4"]}
     files = []
     for i in range(1, 4):
-        p = folder / f"{i:02d}.jpg"
+        ext = ".webp" if i == 2 else ".jpg"  # 模拟原图 webp，交付须转 jpg
+        p = folder / f"{i:02d}{ext}"
         img = Image.new("RGB", (900, 1200), (200 + i * 15, 180, 160))
         ImageDraw.Draw(img).text((40, 40), f"MOCK {item['分类']} {item['序号']:02d}-{i}", fill=(60, 40, 30))
         img.save(p, quality=90); files.append(p.name)
+    files = normalize_images_jpg(folder, files)
     if item["序号"] == 1:  # 模拟实况图：01.jpg + 01.MOV 同名配对（爱思助手格式）
         (folder / "01.MOV").write_bytes(b"\x00\x00\x00\x18ftypmp42mock-live")
         files.append("01.MOV")
@@ -180,6 +182,19 @@ def ensure_jpg(path):
     path.unlink()
     return out
 
+def normalize_images_jpg(folder, files):
+    """图片统一转 JPG 交付（用户定：不要 WEBP 等其他格式）。转不了报错进待补抓。"""
+    out = []
+    for f in files:
+        if Path(f).suffix.lower() in IMG_EXT and not f.endswith(".jpg"):
+            try:
+                out.append(ensure_jpg(folder / f).name)
+            except Exception as e:
+                raise RuntimeError(f"图片 {f} 转 JPG 失败：{e}")
+        else:
+            out.append(f)
+    return out
+
 def ensure_video_cover(folder, files):
     """视频条目必须有 mp4 + 封面图：引擎没给封面就用 ffmpeg 抽一帧，都没有就报错进待补抓。"""
     mp4s = [f for f in files if Path(f).stem.startswith("video") and Path(f).suffix.lower() in (".mp4", ".mov")]
@@ -236,6 +251,7 @@ def save_real(data, folder, allow_video):
             lp = download(live, folder / f"{i:02d}", force_ext=".MOV")
             files.append(lp.name)
     if not files: raise RuntimeError("没下载到任何文件")
+    files = normalize_images_jpg(folder, files)
     if typ == "视频":
         files = ensure_video_cover(folder, files)
     meta["files"] = files
@@ -311,6 +327,7 @@ def toolpro_extract(link, folder, allow_video, want_video=False):
         for i, v in enumerate(videos, 1):
             files.append(dl(v, folder / f"video{i:02d}").name)
     if not files: raise RuntimeError("解析站没返回原图/视频")
+    files = normalize_images_jpg(folder, files)
     if meta["作品类型"] == "视频":
         files = ensure_video_cover(folder, files)
     meta["files"] = files
@@ -339,6 +356,7 @@ def wanyi_extract(link, folder, allow_video):
     if allow_video and r.get("url"):
         files.append(download(r["url"], folder / "video01").name)
     if not files: raise RuntimeError("wanyi 没返回图片/视频")
+    files = normalize_images_jpg(folder, files)
     if meta["作品类型"] == "视频":
         files = ensure_video_cover(folder, files)
     meta["files"] = files
@@ -612,6 +630,8 @@ def cmd_validate(a):
             for f in it.get("files", []):
                 if f.endswith(".MOV") and f"{Path(f).stem}.jpg" not in it.get("files", []):
                     problems.append(f"{key} 实况 {f} 缺同名 jpg 配对（爱思助手认 xxx.jpg+xxx.MOV）")
+                if Path(f).suffix.lower() in IMG_EXT and not f.endswith(".jpg"):
+                    problems.append(f"{key} 图片 {f} 不是 JPG（图片统一 JPG，不要 WEBP 等格式）")
                 if "_live" in f:
                     problems.append(f"{key} 实况命名还是旧格式 {f}，应为同名 xxx.jpg+xxx.MOV")
             for f in it.get("files", []):
@@ -655,7 +675,8 @@ def cmd_import_video(a):
         cov = Path(a.cover)
         if not cov.exists(): sys.exit(f"封面文件不存在：{cov}")
         if cov.resolve() != (folder / "cover.jpg").resolve():
-            shutil.copyfile(cov, folder / "cover.jpg")
+            shutil.copyfile(cov, folder / f"cover{cov.suffix.lower()}")
+            ensure_jpg(folder / f"cover{cov.suffix.lower()}")
         files.append("cover.jpg")
     files = ensure_video_cover(folder, files)
     key = f"{group}-{a.index:02d}"
